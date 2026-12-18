@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
@@ -40,12 +41,18 @@ from sayrun.core.schemas import (
     StepHistoryEntry,
     StepProposal,
 )
-from sayrun.observability.action_logger import DEFAULT_LOG_PATH, append_action_log
+from sayrun.observability.action_logger import (
+    DEFAULT_LOG_PATH,
+    append_action_log,
+    append_security_event,
+)
 from sayrun.safety.confirmation import (
     evaluate_policy,
     format_proposal_for_terminal,
     request_user_confirmation,
 )
+from sayrun.safety.kill_switch import KillSwitch, KillSwitchTriggeredError
+from sayrun.safety.password_guard import PasswordFieldBlockedError
 
 DEFAULT_MAX_STEPS = 10
 DEFAULT_MAX_UNCHANGED_REPEATS = 3
@@ -335,6 +342,67 @@ def _call_propose_fn(
     return _normalize_to_step_proposal(raw)
 
 
+def _abort_for_kill_switch(
+    *,
+    resolved_run_id: str,
+    step_index: int,
+    step_started_at: float,
+    run_started_at: float,
+    proposal: StepProposal | None,
+    proposal_latency_ms: float,
+    ttfa_ms: float | None,
+    step_records: list[StepRecord],
+    err: TextIO,
+    log_path: Path | str,
+    reason: str,
+) -> LoopRunResult:
+    step_latency_ms = (time.perf_counter() - step_started_at) * 1000.0
+    total_latency_ms = (time.perf_counter() - run_started_at) * 1000.0
+    append_security_event(
+        event_type="kill_switch_triggered",
+        reason=reason,
+        action=proposal.action if proposal is not None else None,
+        target_label=proposal.target.label if (proposal is not None and proposal.target is not None) else None,
+        log_path=log_path,
+    )
+    append_action_log(
+        proposed_action=proposal,
+        approved=False,
+        execution_status="aborted_by_kill_switch",
+        command_to_proposal_ms=proposal_latency_ms,
+        log_path=log_path,
+        run_id=resolved_run_id,
+        step_index=step_index,
+        ttfa_ms=ttfa_ms,
+        step_latency_ms=step_latency_ms,
+        final_status="aborted_by_kill_switch",
+        error=reason,
+    )
+    step_records.append(
+        StepRecord(
+            step_index=step_index,
+            proposal=proposal,
+            approved=False,
+            execution_status="aborted_by_kill_switch",
+            screen_changed=None,
+            proposal_latency_ms=proposal_latency_ms,
+            step_latency_ms=step_latency_ms,
+            error=reason,
+        )
+    )
+    err.write(f"ABORTED by global kill switch at step {step_index}: {reason}\n")
+    err.flush()
+    return LoopRunResult(
+        run_id=resolved_run_id,
+        final_status="aborted_by_kill_switch",
+        steps=tuple(step_records),
+        ttfa_ms=ttfa_ms,
+        total_latency_ms=total_latency_ms,
+        exit_code=130,
+        error=reason,
+    )
+
+
 def run_command_loop(
     command: str,
     *,
@@ -355,6 +423,8 @@ def run_command_loop(
     error_stream: TextIO | None = None,
     log_path: Path | str = DEFAULT_LOG_PATH,
     run_id: str | None = None,
+    kill_switch: KillSwitch | None = None,
+    stop_event: threading.Event | None = None,
 ) -> LoopRunResult:
     """Execute the Stage 2 closed loop: Observe -> Reason -> Approve -> Act -> Verify."""
     if max_steps < 1:
@@ -406,6 +476,21 @@ def run_command_loop(
         active_propose_fn = propose_fn
 
     run_started_at = time.perf_counter()
+    active_stop_event = stop_event if stop_event is not None else (kill_switch.stop_event if kill_switch is not None else None)
+
+    def _kill_reason() -> str:
+        if kill_switch is not None and kill_switch.reason:
+            return kill_switch.reason
+        return "Global kill switch triggered."
+
+    def _interruptible_sleep(duration_s: float) -> None:
+        if duration_s <= 0:
+            return
+        if active_stop_event is not None and sleep_fn is time.sleep:
+            active_stop_event.wait(timeout=duration_s)
+        else:
+            sleep_fn(duration_s)
+
     ttfa_ms: float | None = None
     step_records: list[StepRecord] = []
     history: list[StepHistoryEntry] = []
@@ -414,6 +499,21 @@ def run_command_loop(
 
     for step_index in range(max_steps):
         step_started_at = time.perf_counter()
+
+        if active_stop_event is not None and active_stop_event.is_set():
+            return _abort_for_kill_switch(
+                resolved_run_id=resolved_run_id,
+                step_index=step_index,
+                step_started_at=step_started_at,
+                run_started_at=run_started_at,
+                proposal=None,
+                proposal_latency_ms=0.0,
+                ttfa_ms=ttfa_ms,
+                step_records=step_records,
+                err=err,
+                log_path=log_path,
+                reason=_kill_reason(),
+            )
 
         # 1. OBSERVE: Capture a fresh screenshot before reasoning.
         try:
@@ -523,6 +623,21 @@ def run_command_loop(
             )
 
         proposal_latency_ms = (time.perf_counter() - step_started_at) * 1000.0
+
+        if active_stop_event is not None and active_stop_event.is_set():
+            return _abort_for_kill_switch(
+                resolved_run_id=resolved_run_id,
+                step_index=step_index,
+                step_started_at=step_started_at,
+                run_started_at=run_started_at,
+                proposal=proposal,
+                proposal_latency_ms=proposal_latency_ms,
+                ttfa_ms=ttfa_ms,
+                step_records=step_records,
+                err=err,
+                log_path=log_path,
+                reason=_kill_reason(),
+            )
 
         # Terminal completion check (`done` state reached).
         if proposal.done:
@@ -661,14 +776,92 @@ def run_command_loop(
             and get_foreground_window_handle() != observed_fg_hwnd
             and restore_foreground_window(observed_fg_hwnd)
         ):
-            sleep_fn(0.06)
+            _interruptible_sleep(0.06)
+
+        if active_stop_event is not None and active_stop_event.is_set():
+            return _abort_for_kill_switch(
+                resolved_run_id=resolved_run_id,
+                step_index=step_index,
+                step_started_at=step_started_at,
+                run_started_at=run_started_at,
+                proposal=proposal,
+                proposal_latency_ms=proposal_latency_ms,
+                ttfa_ms=ttfa_ms,
+                step_records=step_records,
+                err=err,
+                log_path=log_path,
+                reason=_kill_reason(),
+            )
 
         # 4. ACT: Execute the approved atomic action.
         try:
-            execute_fn(
-                executable_proposal,
-                token=ApprovedExecutionToken(approved=True),
-                screenshot=pre_screenshot,
+            if execute_fn is execute_approved_action:
+                execute_fn(
+                    executable_proposal,
+                    token=ApprovedExecutionToken(approved=True),
+                    screenshot=pre_screenshot,
+                    stop_event=active_stop_event,
+                    security_log_path=log_path,
+                )
+            else:
+                execute_fn(
+                    executable_proposal,
+                    token=ApprovedExecutionToken(approved=True),
+                    screenshot=pre_screenshot,
+                )
+        except KillSwitchTriggeredError as exc:
+            return _abort_for_kill_switch(
+                resolved_run_id=resolved_run_id,
+                step_index=step_index,
+                step_started_at=step_started_at,
+                run_started_at=run_started_at,
+                proposal=proposal,
+                proposal_latency_ms=proposal_latency_ms,
+                ttfa_ms=ttfa_ms,
+                step_records=step_records,
+                err=err,
+                log_path=log_path,
+                reason=str(exc) or _kill_reason(),
+            )
+        except PasswordFieldBlockedError as exc:
+            error_msg = str(exc) or "Hard-blocked: focused UI element is a password or secret field."
+            err.write(f"Security block at step {step_index}: {error_msg}\n")
+            err.flush()
+            step_latency_ms = (time.perf_counter() - step_started_at) * 1000.0
+            total_latency_ms = (time.perf_counter() - run_started_at) * 1000.0
+            append_action_log(
+                proposed_action=proposal,
+                approved=True,
+                execution_status="blocked_by_policy",
+                command_to_proposal_ms=proposal_latency_ms,
+                log_path=log_path,
+                run_id=resolved_run_id,
+                step_index=step_index,
+                ttfa_ms=ttfa_ms,
+                step_latency_ms=step_latency_ms,
+                final_status="blocked_by_policy",
+                error=error_msg,
+            )
+            step_records.append(
+                StepRecord(
+                    step_index=step_index,
+                    proposal=proposal,
+                    approved=True,
+                    execution_status="blocked_by_policy",
+                    screen_changed=None,
+                    proposal_latency_ms=proposal_latency_ms,
+                    step_latency_ms=step_latency_ms,
+                    error=error_msg,
+                )
+            )
+            return LoopRunResult(
+                run_id=resolved_run_id,
+                final_status="blocked_by_policy",
+                steps=tuple(step_records),
+                ttfa_ms=ttfa_ms,
+                total_latency_ms=total_latency_ms,
+                exit_code=1,
+                error=error_msg,
             )
         except (ExecutionError, PermissionError, RuntimeError, ValueError, OSError) as exc:
             error_msg = str(exc) or type(exc).__name__
@@ -716,7 +909,22 @@ def run_command_loop(
 
         # 5. VERIFY: Re-observe screen state to detect state change and catch stuck loops.
         if verify_delay_s > 0:
-            sleep_fn(verify_delay_s)
+            _interruptible_sleep(verify_delay_s)
+
+        if active_stop_event is not None and active_stop_event.is_set():
+            return _abort_for_kill_switch(
+                resolved_run_id=resolved_run_id,
+                step_index=step_index,
+                step_started_at=step_started_at,
+                run_started_at=run_started_at,
+                proposal=proposal,
+                proposal_latency_ms=proposal_latency_ms,
+                ttfa_ms=ttfa_ms,
+                step_records=step_records,
+                err=err,
+                log_path=log_path,
+                reason=_kill_reason(),
+            )
 
         try:
             post_screenshot = capture_fn()
