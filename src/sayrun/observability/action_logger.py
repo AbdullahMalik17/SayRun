@@ -92,3 +92,42 @@ def append_action_log(
         handle.write(serialized + "\n")
 
     return record
+
+
+def append_security_event(
+    *,
+    event_type: str,
+    reason: str,
+    action: str | None = None,
+    target_label: str | None = None,
+    element_name: str | None = None,
+    element_automation_id: str | None = None,
+    is_password: bool | None = None,
+    log_path: Path | str = DEFAULT_LOG_PATH,
+) -> dict[str, Any]:
+    """Append a privacy-safe security event record (never logs typed text or secrets)."""
+    path = Path(log_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    record: dict[str, Any] = {
+        "timestamp": datetime.now(UTC).isoformat(),
+        "record_type": "security_event",
+        "event_type": event_type,
+        "reason": reason,
+    }
+    if action is not None:
+        record["action"] = action
+    if target_label is not None:
+        record["target_label"] = target_label
+    if element_name is not None:
+        record["element_name"] = element_name
+    if element_automation_id is not None:
+        record["element_automation_id"] = element_automation_id
+    if is_password is not None:
+        record["is_password"] = bool(is_password)
+
+    serialized = json.dumps(record, ensure_ascii=False)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(serialized + "\n")
+
+    return record

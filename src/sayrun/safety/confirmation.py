@@ -1,64 +1,34 @@
-"""Local policy validation and explicit terminal confirmation wall for Stage 1."""
+"""Local policy validation and explicit terminal confirmation wall."""
 
 from __future__ import annotations
 
-import re
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
 from typing import TextIO
 
 from sayrun.core.schemas import ProposedAction
-
-# Explicit safe allowlist for open_app starting with notepad.exe (lowercase normalized).
-SAFE_APP_ALLOWLIST: dict[str, str] = {
-    "notepad": "notepad.exe",
-    "notepad.exe": "notepad.exe",
-}
-
-_CREDENTIAL_PATTERNS = re.compile(
-    r"\b(password|passwd|passcode|pin|secret|api[_\s-]*key|token|credential|cvv|ssn)\b",
-    re.IGNORECASE,
+from sayrun.safety.policy import (
+    SAFE_APP_ALLOWLIST,
+    PolicyDecision,
+    classify_action,
+    evaluate_policy,
 )
 
-
-@dataclass(frozen=True, slots=True)
-class PolicyDecision:
-    """Outcome of local non-bypassable policy inspection."""
-
-    allowed: bool
-    reason: str | None = None
-    normalized_app: str | None = None
-
-
-def evaluate_policy(proposal: ProposedAction) -> PolicyDecision:
-    """Enforce local password-field blocking and open_app executable allowlist."""
-    # Never interact with credential or secret targets.
-    if _CREDENTIAL_PATTERNS.search(proposal.target.label):
-        return PolicyDecision(
-            allowed=False,
-            reason="Blocked by safety policy: credential or password field detected in target.",
-        )
-
-    if proposal.action == "open_app":
-        raw_app = (proposal.target.app_name or "").strip().lower()
-        normalized = SAFE_APP_ALLOWLIST.get(raw_app)
-        if normalized is None:
-            allowed_list = ", ".join(sorted(set(SAFE_APP_ALLOWLIST.values())))
-            return PolicyDecision(
-                allowed=False,
-                reason=(
-                    f"Blocked by safety policy: '{proposal.target.app_name}' is not in the "
-                    f"approved Stage 1 app allowlist ({allowed_list})."
-                ),
-            )
-        return PolicyDecision(allowed=True, normalized_app=normalized)
-
-    return PolicyDecision(allowed=True)
+__all__ = [
+    "SAFE_APP_ALLOWLIST",
+    "PolicyDecision",
+    "evaluate_policy",
+    "format_proposal_for_terminal",
+    "request_user_confirmation",
+]
 
 
 def format_proposal_for_terminal(proposal: ProposedAction) -> str:
     """Render a clear, human-readable summary of the proposed action before confirmation."""
+    classification = classify_action(proposal)
+    effective_risk = classification.effective_risk.upper()
+    llm_risk = proposal.risk_level.upper()
+
     lines = [
         "=== SayRun Proposed Action ===",
         f"  Action     : {proposal.action}",
@@ -72,7 +42,12 @@ def format_proposal_for_terminal(proposal: ProposedAction) -> str:
         lines.append(f"  Text       : {proposal.target.text!r} ({len(proposal.target.text)} chars)")
     if proposal.action == "press_key" and proposal.target.key is not None:
         lines.append(f"  Key        : {proposal.target.key}")
-    lines.append(f"  Risk Level : {proposal.risk_level.upper()}")
+    if effective_risk != llm_risk:
+        lines.append(f"  Risk Level : {effective_risk} (policy override; model reported {llm_risk})")
+    else:
+        lines.append(f"  Risk Level : {effective_risk}")
+    if classification.requires_confirmation and classification.reasons:
+        lines.append(f"  Policy Wall: {' | '.join(classification.reasons)}")
     lines.append(f"  Reasoning  : {proposal.reasoning}")
     lines.append("==============================")
     return "\n".join(lines)

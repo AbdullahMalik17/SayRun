@@ -5,8 +5,11 @@ from __future__ import annotations
 import shutil
 import subprocess
 import sys
+import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from pynput.keyboard import Controller as KeyboardController
@@ -24,7 +27,15 @@ from sayrun.adapters.win32_utils import (
     read_child_edit_texts,
 )
 from sayrun.core.schemas import ProposedAction, ScreenCapture
+from sayrun.observability.action_logger import DEFAULT_LOG_PATH, append_security_event
 from sayrun.safety.confirmation import SAFE_APP_ALLOWLIST, evaluate_policy
+from sayrun.safety.kill_switch import KillSwitchTriggeredError
+from sayrun.safety.password_guard import (
+    FocusedElementInfo,
+    PasswordFieldBlockedError,
+    check_focused_element_for_password,
+    get_focused_uia_element,
+)
 
 
 class ExecutionError(RuntimeError):
@@ -117,6 +128,32 @@ def _resolve_safe_type_click_coords(
     return screen_x, screen_y
 
 
+def _enforce_password_field_blocker(
+    proposal: ProposedAction,
+    *,
+    focus_inspector_fn: Callable[[], FocusedElementInfo | None],
+    security_log_path: Path | str,
+) -> None:
+    """Query the currently focused UIA element before any `type` action and hard-block secrets."""
+    check = check_focused_element_for_password(focus_inspector_fn=focus_inspector_fn)
+    if not check.blocked:
+        return
+
+    reason = check.reason or "Hard-blocked: focused UI element is a password or secret field."
+    elem = check.element
+    append_security_event(
+        event_type="password_field_blocked",
+        reason=reason,
+        action=proposal.action,
+        target_label=proposal.target.label,
+        element_name=elem.name if elem is not None else None,
+        element_automation_id=elem.automation_id if elem is not None else None,
+        is_password=elem.is_password if elem is not None else None,
+        log_path=security_log_path,
+    )
+    raise PasswordFieldBlockedError(reason)
+
+
 def execute_approved_action(
     proposal: ProposedAction,
     *,
@@ -125,12 +162,19 @@ def execute_approved_action(
     mouse: Any | None = None,
     keyboard: Any | None = None,
     popen_fn: Any = subprocess.Popen,
+    stop_event: threading.Event | None = None,
+    focus_inspector_fn: Callable[[], FocusedElementInfo | None] | None = None,
+    security_log_path: Path | str = DEFAULT_LOG_PATH,
 ) -> None:
     """Execute a single explicitly approved and policy-validated action.
 
-    Refuses execution if `token.approved` is not strictly `True` or if policy fails.
+    Refuses execution if `token.approved` is not strictly `True`, if `stop_event` is set,
+    if policy fails, or if a `type` action targets a password/PIN/OTP/secret field.
     Never uses `shell=True`.
     """
+    if stop_event is not None and stop_event.is_set():
+        raise KillSwitchTriggeredError("Execution aborted: global kill switch is active.")
+
     if not isinstance(token, ApprovedExecutionToken) or token.approved is not True:
         raise PermissionError("Refusing to execute action without explicit user approval.")
 
@@ -155,6 +199,17 @@ def execute_approved_action(
         if not proposal.target.text:
             raise ExecutionError("Type action requires non-empty text.")
         is_live_input = mouse is None and keyboard is None
+        inspector = (
+            focus_inspector_fn
+            if focus_inspector_fn is not None
+            else (get_focused_uia_element if is_live_input else None)
+        )
+        if inspector is not None:
+            _enforce_password_field_blocker(
+                proposal,
+                focus_inspector_fn=inspector,
+                security_log_path=security_log_path,
+            )
         if is_live_input and "notepad" in proposal.target.label.lower():
             cur_fg = get_foreground_hwnd()
             if get_window_class(cur_fg) != "Notepad":
@@ -167,11 +222,22 @@ def execute_approved_action(
             screen_x, screen_y = screenshot.to_screen_coords(proposal.target.x, proposal.target.y)
             if is_live_input:
                 screen_x, screen_y = _resolve_safe_type_click_coords(proposal, screen_x, screen_y)
+            if stop_event is not None and stop_event.is_set():
+                raise KillSwitchTriggeredError("Execution aborted: global kill switch is active.")
             mouse_ctrl = mouse if mouse is not None else MouseController()
             mouse_ctrl.position = (screen_x, screen_y)
             mouse_ctrl.click(Button.left, 1)
             if is_live_input:
                 time.sleep(0.08)
+            # Re-check focused element after click before sending any keystrokes.
+            if inspector is not None:
+                _enforce_password_field_blocker(
+                    proposal,
+                    focus_inspector_fn=inspector,
+                    security_log_path=security_log_path,
+                )
+        if stop_event is not None and stop_event.is_set():
+            raise KillSwitchTriggeredError("Execution aborted: global kill switch is active.")
         kb_ctrl = keyboard if keyboard is not None else KeyboardController()
         kb_ctrl.type(proposal.target.text)
         if is_live_input:

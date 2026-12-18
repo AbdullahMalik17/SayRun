@@ -17,6 +17,7 @@ ExecutionStatus = Literal[
     "execution_failed",
     "proposal_failed",
     "blocked_by_policy",
+    "aborted_by_kill_switch",
     "max_steps_exceeded",
     "stuck_loop_detected",
 ]
@@ -24,6 +25,7 @@ FinalRunStatus = Literal[
     "completed",
     "denied",
     "blocked_by_policy",
+    "aborted_by_kill_switch",
     "max_steps_exceeded",
     "stuck_loop_detected",
     "proposal_failed",
