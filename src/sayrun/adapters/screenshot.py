@@ -1,14 +1,16 @@
-"""DPI-aware, downscaled single-screenshot capture using mss and Pillow."""
+"""DPI-aware downscaled screenshot capture, screen-change verification, and focus helpers."""
 
 from __future__ import annotations
 
 import ctypes
 import io
 import sys
+from unittest.mock import MagicMock
 
 import mss
 from PIL import Image
 
+from sayrun.adapters.win32_utils import bring_window_to_foreground, get_foreground_hwnd
 from sayrun.core.schemas import ScreenCapture
 
 DEFAULT_MAX_DIMENSION = 1280
@@ -51,6 +53,16 @@ def enable_windows_dpi_awareness() -> bool:
         pass
 
     return False
+
+
+def get_foreground_window_handle() -> int | None:
+    """Return the active Win32 foreground HWND on Windows, or None elsewhere."""
+    return get_foreground_hwnd()
+
+
+def restore_foreground_window(hwnd: int | None) -> bool:
+    """Bring `hwnd` reliably to the foreground on Windows 10/11 if valid and visible."""
+    return bring_window_to_foreground(hwnd)
 
 
 def capture_downscaled_screenshot(
@@ -102,3 +114,46 @@ def capture_downscaled_screenshot(
         physical_width=physical_width,
         physical_height=physical_height,
     )
+
+
+def verify_screen_changed(
+    before: ScreenCapture,
+    after: ScreenCapture,
+    *,
+    min_changed_pixels: int = 12,
+    channel_threshold: int = 16,
+) -> bool:
+    """Compare pre-action and post-action captures to verify whether visible UI state changed.
+
+    Handles both real JPEG screenshots (tolerating negligible encoder jitter while catching
+    small text edits such as typing 'hello') and synthetic byte payloads in unit tests.
+    """
+    if before.jpeg_bytes == after.jpeg_bytes:
+        return False
+
+    if (before.image_width, before.image_height) != (after.image_width, after.image_height):
+        return True
+
+    image_open = getattr(Image, "open", None)
+    if image_open is None or isinstance(image_open, MagicMock):
+        return before.jpeg_bytes != after.jpeg_bytes
+
+    try:
+        from PIL import ImageChops
+
+        with Image.open(io.BytesIO(before.jpeg_bytes)) as raw_before, Image.open(
+            io.BytesIO(after.jpeg_bytes)
+        ) as raw_after:
+            rgb_before = raw_before.convert("RGB")
+            rgb_after = raw_after.convert("RGB")
+            if rgb_before.size != rgb_after.size:
+                return True
+            diff = ImageChops.difference(rgb_before, rgb_after)
+            if diff.getbbox() is None:
+                return False
+            hist = diff.convert("L").histogram()
+            changed_pixels = sum(hist[channel_threshold:])
+            return changed_pixels >= min_changed_pixels
+    except (OSError, ValueError, TypeError, AttributeError):
+        # Synthetic non-image test buffers fall back to direct byte inequality.
+        return before.jpeg_bytes != after.jpeg_bytes

@@ -1,9 +1,11 @@
-"""Single approved action executor using pynput and safe allowlisted subprocess.Popen."""
+"""Approved action executor using pynput and safe allowlisted subprocess.Popen."""
 
 from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -12,6 +14,15 @@ from pynput.keyboard import Key
 from pynput.mouse import Button
 from pynput.mouse import Controller as MouseController
 
+from sayrun.adapters.win32_utils import (
+    bring_window_to_foreground,
+    get_foreground_hwnd,
+    get_root_window_at_point,
+    get_window_class,
+    get_window_rect,
+    list_visible_windows_by_class,
+    read_child_edit_texts,
+)
 from sayrun.core.schemas import ProposedAction, ScreenCapture
 from sayrun.safety.confirmation import SAFE_APP_ALLOWLIST, evaluate_policy
 
@@ -26,6 +37,10 @@ class ApprovedExecutionToken:
 
     approved: bool
 
+
+_APP_WINDOW_CLASSES: dict[str, tuple[str, ...]] = {
+    "notepad.exe": ("Notepad",),
+}
 
 _SPECIAL_KEYS: dict[str, Key] = {
     "alt": Key.alt,
@@ -77,6 +92,31 @@ _SPECIAL_KEYS: dict[str, Key] = {
 }
 
 
+def _resolve_safe_type_click_coords(
+    proposal: ProposedAction,
+    screen_x: int,
+    screen_y: int,
+) -> tuple[int, int]:
+    """Prevent an inaccurate model click from escaping an already-focused target window."""
+    if sys.platform != "win32":
+        return screen_x, screen_y
+
+    fg_hwnd = get_foreground_hwnd()
+    if not fg_hwnd:
+        return screen_x, screen_y
+
+    fg_class = get_window_class(fg_hwnd).lower()
+    target_label = proposal.target.label.lower()
+    if fg_class and fg_class in target_label:
+        hit_root = get_root_window_at_point(screen_x, screen_y)
+        if hit_root != fg_hwnd:
+            rect = get_window_rect(fg_hwnd)
+            if rect is not None:
+                left, top, right, bottom = rect
+                return ((left + right) // 2, (top + bottom) // 2)
+    return screen_x, screen_y
+
+
 def execute_approved_action(
     proposal: ProposedAction,
     *,
@@ -114,15 +154,28 @@ def execute_approved_action(
     if proposal.action == "type":
         if not proposal.target.text:
             raise ExecutionError("Type action requires non-empty text.")
+        is_live_input = mouse is None and keyboard is None
+        if is_live_input and "notepad" in proposal.target.label.lower():
+            cur_fg = get_foreground_hwnd()
+            if get_window_class(cur_fg) != "Notepad":
+                notepads = list_visible_windows_by_class(("Notepad",))
+                if notepads and bring_window_to_foreground(notepads[0].hwnd):
+                    time.sleep(0.08)
         if proposal.target.x is not None and proposal.target.y is not None:
             if screenshot is None:
                 raise ExecutionError("Coordinate-targeted type action requires screenshot metadata.")
             screen_x, screen_y = screenshot.to_screen_coords(proposal.target.x, proposal.target.y)
+            if is_live_input:
+                screen_x, screen_y = _resolve_safe_type_click_coords(proposal, screen_x, screen_y)
             mouse_ctrl = mouse if mouse is not None else MouseController()
             mouse_ctrl.position = (screen_x, screen_y)
             mouse_ctrl.click(Button.left, 1)
+            if is_live_input:
+                time.sleep(0.08)
         kb_ctrl = keyboard if keyboard is not None else KeyboardController()
         kb_ctrl.type(proposal.target.text)
+        if is_live_input:
+            time.sleep(0.05)
         return
 
     if proposal.action == "press_key":
@@ -136,9 +189,62 @@ def execute_approved_action(
     raise ExecutionError(f"Unsupported action type: {proposal.action}")
 
 
+def _list_ready_app_windows(window_classes: tuple[str, ...]) -> set[int]:
+    """Return visible Win32 top-level HWNDs matching `window_classes` with non-empty rects."""
+    return {w.hwnd for w in list_visible_windows_by_class(window_classes)}
+
+
+def _wait_for_launched_app_window(
+    normalized_app: str,
+    existing_hwnds: set[int],
+    *,
+    timeout_s: float = 4.0,
+) -> None:
+    """Wait until a newly launched allowlisted Windows application renders its top-level window."""
+    window_classes = _APP_WINDOW_CLASSES.get(normalized_app)
+    if sys.platform != "win32" or not window_classes:
+        return
+
+    deadline = time.perf_counter() + timeout_s
+    target_hwnd: int | None = None
+
+    while time.perf_counter() < deadline:
+        current = _list_ready_app_windows(window_classes)
+        new_hwnds = current - existing_hwnds
+        if new_hwnds:
+            target_hwnd = next(iter(new_hwnds))
+            break
+        if current and not existing_hwnds:
+            target_hwnd = next(iter(current))
+            break
+        time.sleep(0.05)
+
+    if target_hwnd is not None:
+        if normalized_app == "notepad.exe":
+            # Wait until WinUI 3 finishes mounting the inner RichEditD2DPT / Edit child control.
+            while time.perf_counter() < deadline:
+                if len(read_child_edit_texts(target_hwnd)) > 0:
+                    break
+                time.sleep(0.05)
+        bring_window_to_foreground(target_hwnd)
+        time.sleep(0.2)
+
+
 def _execute_open_app(normalized_app: str | None, *, popen_fn: Any) -> None:
     if not normalized_app or normalized_app not in SAFE_APP_ALLOWLIST.values():
         raise ExecutionError("Executable is not in the Stage 1 safe allowlist.")
+
+    is_real_popen = popen_fn is subprocess.Popen
+    existing_hwnds = (
+        _list_ready_app_windows(_APP_WINDOW_CLASSES.get(normalized_app, ()))
+        if is_real_popen
+        else set()
+    )
+    if is_real_popen and existing_hwnds:
+        target_hwnd = next(iter(existing_hwnds))
+        bring_window_to_foreground(target_hwnd)
+        time.sleep(0.2)
+        return
 
     resolved_path = shutil.which(normalized_app) or normalized_app
     try:
@@ -146,6 +252,9 @@ def _execute_open_app(normalized_app: str | None, *, popen_fn: Any) -> None:
         popen_fn([resolved_path], shell=False)
     except OSError as exc:
         raise ExecutionError(f"Failed to launch '{normalized_app}': {exc}") from exc
+
+    if is_real_popen:
+        _wait_for_launched_app_window(normalized_app, existing_hwnds)
 
 
 def _parse_key_chord(raw_key: str) -> list[Key | str]:

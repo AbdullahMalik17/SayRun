@@ -1,19 +1,27 @@
-"""Append-only structured JSONL logger with privacy filtering for Stage 1 actions."""
+"""Append-only structured JSONL logger with privacy filtering for Stage 1 & Stage 2 runs."""
 
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from sayrun.core.schemas import ExecutionStatus, ProposedAction
+from sayrun.core.schemas import (
+    ExecutionStatus,
+    FinalRunStatus,
+    ProposedAction,
+    StepProposal,
+)
 
 DEFAULT_LOG_PATH = Path("logs") / "actions.jsonl"
 
 
-def sanitize_proposed_action(proposal: ProposedAction | None) -> dict[str, Any] | None:
-    """Serialize a `ProposedAction` while redacting raw user-typed text payloads.
+def sanitize_proposed_action(
+    proposal: ProposedAction | StepProposal | None,
+) -> dict[str, Any] | None:
+    """Serialize a `ProposedAction` or `StepProposal` while redacting typed text payloads.
 
     Per `DESIGN.md` and `AGENTS.md`, logs must never store passwords, screenshots,
     API keys, or sensitive typed text payloads.
@@ -25,30 +33,57 @@ def sanitize_proposed_action(proposal: ProposedAction | None) -> dict[str, Any] 
     target = data.get("target")
     if isinstance(target, dict) and target.get("text") is not None:
         raw_text = str(target["text"])
-        target["text"] = f"<redacted:{len(raw_text)}_chars>"
+        redacted_token = f"<redacted:{len(raw_text)}_chars>"
+        target["text"] = redacted_token
+        if raw_text and isinstance(data.get("reasoning"), str):
+            data["reasoning"] = data["reasoning"].replace(raw_text, redacted_token)
     return data
 
 
 def append_action_log(
     *,
-    proposed_action: ProposedAction | None,
+    proposed_action: ProposedAction | StepProposal | None,
     approved: bool,
     execution_status: ExecutionStatus,
     command_to_proposal_ms: float,
     log_path: Path | str = DEFAULT_LOG_PATH,
+    run_id: str | None = None,
+    step_index: int = 0,
+    ttfa_ms: float | None = None,
+    step_latency_ms: float | None = None,
+    final_status: FinalRunStatus | None = None,
+    screen_changed: bool | None = None,
     error: str | None = None,
 ) -> dict[str, Any]:
-    """Append a single structured JSONL record to `logs/actions.jsonl` and return it."""
+    """Append a single structured JSONL step record to `logs/actions.jsonl` and return it."""
     path = Path(log_path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
+    resolved_run_id = run_id if run_id else uuid.uuid4().hex
+    proposal_ms = round(max(0.0, float(command_to_proposal_ms)), 2)
+    resolved_step_latency_ms = (
+        round(max(0.0, float(step_latency_ms)), 2)
+        if step_latency_ms is not None
+        else proposal_ms
+    )
+    resolved_ttfa_ms = (
+        round(max(0.0, float(ttfa_ms)), 2) if ttfa_ms is not None else None
+    )
+
     record: dict[str, Any] = {
         "timestamp": datetime.now(UTC).isoformat(),
+        "run_id": resolved_run_id,
+        "step_index": int(step_index),
         "proposed_action": sanitize_proposed_action(proposed_action),
         "approved": bool(approved),
         "execution_status": execution_status,
-        "command_to_proposal_ms": round(max(0.0, float(command_to_proposal_ms)), 2),
+        "command_to_proposal_ms": proposal_ms,
+        "ttfa_ms": resolved_ttfa_ms,
+        "step_latency_ms": resolved_step_latency_ms,
+        "final_status": final_status,
     }
+    if screen_changed is not None:
+        record["screen_changed"] = bool(screen_changed)
     if error:
         record["error"] = error
 
