@@ -41,6 +41,7 @@ from sayrun.core.schemas import (
     StepHistoryEntry,
     StepProposal,
 )
+from sayrun.core.waits import wait_for_focus_change
 from sayrun.observability.action_logger import (
     DEFAULT_LOG_PATH,
     append_action_log,
@@ -776,7 +777,13 @@ def run_command_loop(
             and get_foreground_window_handle() != observed_fg_hwnd
             and restore_foreground_window(observed_fg_hwnd)
         ):
-            _interruptible_sleep(0.06)
+            wait_for_focus_change(
+                get_foreground_window_handle,
+                observed_fg_hwnd,
+                timeout_s=0.12,
+                poll_interval_s=0.008,
+                stop_event=active_stop_event,
+            )
 
         if active_stop_event is not None and active_stop_event.is_set():
             return _abort_for_kill_switch(
