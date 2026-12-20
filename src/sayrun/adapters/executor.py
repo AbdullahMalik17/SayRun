@@ -17,6 +17,7 @@ from pynput.keyboard import Key
 from pynput.mouse import Button
 from pynput.mouse import Controller as MouseController
 
+from sayrun.adapters.uia import UIElementRef, focus_or_click_uia_element
 from sayrun.adapters.win32_utils import (
     bring_window_to_foreground,
     get_foreground_hwnd,
@@ -27,6 +28,7 @@ from sayrun.adapters.win32_utils import (
     read_child_edit_texts,
 )
 from sayrun.core.schemas import ProposedAction, ScreenCapture
+from sayrun.core.waits import wait_for_focus_change, wait_for_window_created, wait_until
 from sayrun.observability.action_logger import DEFAULT_LOG_PATH, append_security_event
 from sayrun.safety.confirmation import SAFE_APP_ALLOWLIST, evaluate_policy
 from sayrun.safety.kill_switch import KillSwitchTriggeredError
@@ -159,6 +161,7 @@ def execute_approved_action(
     *,
     token: ApprovedExecutionToken,
     screenshot: ScreenCapture | None = None,
+    element_ref: UIElementRef | None = None,
     mouse: Any | None = None,
     keyboard: Any | None = None,
     popen_fn: Any = subprocess.Popen,
@@ -183,10 +186,23 @@ def execute_approved_action(
         raise ExecutionError(decision.reason or "Blocked by local safety policy.")
 
     if proposal.action == "open_app":
-        _execute_open_app(decision.normalized_app, popen_fn=popen_fn)
+        _execute_open_app(decision.normalized_app, popen_fn=popen_fn, stop_event=stop_event)
         return
 
     if proposal.action == "click":
+        if element_ref is not None:
+            is_live_input = mouse is None and keyboard is None
+            inspector = (
+                focus_inspector_fn
+                if focus_inspector_fn is not None
+                else (get_focused_uia_element if is_live_input else None)
+            )
+            focus_or_click_uia_element(
+                element_ref,
+                mouse=mouse,
+                focus_inspector_fn=inspector,
+            )
+            return
         if screenshot is None or proposal.target.x is None or proposal.target.y is None:
             raise ExecutionError("Click action requires screenshot metadata and target coordinates.")
         screen_x, screen_y = screenshot.to_screen_coords(proposal.target.x, proposal.target.y)
@@ -215,8 +231,26 @@ def execute_approved_action(
             if get_window_class(cur_fg) != "Notepad":
                 notepads = list_visible_windows_by_class(("Notepad",))
                 if notepads and bring_window_to_foreground(notepads[0].hwnd):
-                    time.sleep(0.08)
-        if proposal.target.x is not None and proposal.target.y is not None:
+                    wait_for_focus_change(
+                        get_foreground_hwnd,
+                        notepads[0].hwnd,
+                        timeout_s=0.15,
+                        poll_interval_s=0.008,
+                        stop_event=stop_event,
+                    )
+        if element_ref is not None and proposal.target.x is None and proposal.target.y is None:
+            focus_or_click_uia_element(
+                element_ref,
+                mouse=mouse,
+                focus_inspector_fn=inspector,
+            )
+            if inspector is not None:
+                _enforce_password_field_blocker(
+                    proposal,
+                    focus_inspector_fn=inspector,
+                    security_log_path=security_log_path,
+                )
+        elif proposal.target.x is not None and proposal.target.y is not None:
             if screenshot is None:
                 raise ExecutionError("Coordinate-targeted type action requires screenshot metadata.")
             screen_x, screen_y = screenshot.to_screen_coords(proposal.target.x, proposal.target.y)
@@ -228,7 +262,15 @@ def execute_approved_action(
             mouse_ctrl.position = (screen_x, screen_y)
             mouse_ctrl.click(Button.left, 1)
             if is_live_input:
-                time.sleep(0.08)
+                target_root = get_root_window_at_point(screen_x, screen_y)
+                if target_root is not None:
+                    wait_for_focus_change(
+                        get_foreground_hwnd,
+                        target_root,
+                        timeout_s=0.08,
+                        poll_interval_s=0.008,
+                        stop_event=stop_event,
+                    )
             # Re-check focused element after click before sending any keystrokes.
             if inspector is not None:
                 _enforce_password_field_blocker(
@@ -240,8 +282,6 @@ def execute_approved_action(
             raise KillSwitchTriggeredError("Execution aborted: global kill switch is active.")
         kb_ctrl = keyboard if keyboard is not None else KeyboardController()
         kb_ctrl.type(proposal.target.text)
-        if is_live_input:
-            time.sleep(0.05)
         return
 
     if proposal.action == "press_key":
@@ -265,38 +305,47 @@ def _wait_for_launched_app_window(
     existing_hwnds: set[int],
     *,
     timeout_s: float = 4.0,
+    stop_event: threading.Event | None = None,
 ) -> None:
-    """Wait until a newly launched allowlisted Windows application renders its top-level window."""
+    """Wait via event-driven polling until a launched allowlisted window is ready and focused."""
     window_classes = _APP_WINDOW_CLASSES.get(normalized_app)
     if sys.platform != "win32" or not window_classes:
         return
 
     deadline = time.perf_counter() + timeout_s
-    target_hwnd: int | None = None
-
-    while time.perf_counter() < deadline:
-        current = _list_ready_app_windows(window_classes)
-        new_hwnds = current - existing_hwnds
-        if new_hwnds:
-            target_hwnd = next(iter(new_hwnds))
-            break
-        if current and not existing_hwnds:
-            target_hwnd = next(iter(current))
-            break
-        time.sleep(0.05)
+    target_hwnd = wait_for_window_created(
+        lambda: _list_ready_app_windows(window_classes),
+        existing_hwnds,
+        timeout_s=timeout_s,
+        poll_interval_s=0.015,
+        stop_event=stop_event,
+    )
 
     if target_hwnd is not None:
         if normalized_app == "notepad.exe":
-            # Wait until WinUI 3 finishes mounting the inner RichEditD2DPT / Edit child control.
-            while time.perf_counter() < deadline:
-                if len(read_child_edit_texts(target_hwnd)) > 0:
-                    break
-                time.sleep(0.05)
+            remaining = max(0.0, deadline - time.perf_counter())
+            wait_until(
+                lambda: len(read_child_edit_texts(target_hwnd)) > 0,
+                timeout_s=remaining,
+                poll_interval_s=0.015,
+                stop_event=stop_event,
+            )
         bring_window_to_foreground(target_hwnd)
-        time.sleep(0.2)
+        wait_for_focus_change(
+            get_foreground_hwnd,
+            target_hwnd,
+            timeout_s=0.25,
+            poll_interval_s=0.008,
+            stop_event=stop_event,
+        )
 
 
-def _execute_open_app(normalized_app: str | None, *, popen_fn: Any) -> None:
+def _execute_open_app(
+    normalized_app: str | None,
+    *,
+    popen_fn: Any,
+    stop_event: threading.Event | None = None,
+) -> None:
     if not normalized_app or normalized_app not in SAFE_APP_ALLOWLIST.values():
         raise ExecutionError("Executable is not in the Stage 1 safe allowlist.")
 
@@ -309,7 +358,13 @@ def _execute_open_app(normalized_app: str | None, *, popen_fn: Any) -> None:
     if is_real_popen and existing_hwnds:
         target_hwnd = next(iter(existing_hwnds))
         bring_window_to_foreground(target_hwnd)
-        time.sleep(0.2)
+        wait_for_focus_change(
+            get_foreground_hwnd,
+            target_hwnd,
+            timeout_s=0.2,
+            poll_interval_s=0.008,
+            stop_event=stop_event,
+        )
         return
 
     resolved_path = shutil.which(normalized_app) or normalized_app
@@ -320,7 +375,7 @@ def _execute_open_app(normalized_app: str | None, *, popen_fn: Any) -> None:
         raise ExecutionError(f"Failed to launch '{normalized_app}': {exc}") from exc
 
     if is_real_popen:
-        _wait_for_launched_app_window(normalized_app, existing_hwnds)
+        _wait_for_launched_app_window(normalized_app, existing_hwnds, stop_event=stop_event)
 
 
 def _parse_key_chord(raw_key: str) -> list[Key | str]:

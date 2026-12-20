@@ -1,0 +1,57 @@
+name: Bug Report
+description: Report a bug, regression, or unexpected behavior in SayRun.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Privacy & Safety Check:** Do NOT paste API keys, `.env` contents, passwords, personal screenshots, raw audio, or banking/sensitive data.
+        If you found a **security vulnerability or safety-gate bypass**, please stop and report it privately via [GitHub Security Advisories](https://github.com/AbdullahMalik17/SayRun/security/advisories/new) instead.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: A clear, concise description of the bug.
+      placeholder: Describe what you expected vs. what actually happened.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Use synthetic commands/data only.
+      placeholder: |
+        1. Run `sayrun "..."` (or `pytest tests/...`)
+        2. Approve / deny prompt
+        3. Observe error or unexpected behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant output or redacted log snippet
+      description: Redact any personal paths or sensitive text before pasting.
+      render: text
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS version, Python version, SayRun branch/commit or version.
+      placeholder: "Windows 11, Python 3.12, stage-6-release (v0.2.0)"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: safety_confirm
+    attributes:
+      label: Safety & privacy confirmation
+      options:
+        - label: I removed all API keys, passwords, personal screenshots, and sensitive data.
+          required: true
+        - label: This is not a security vulnerability or safety-gate bypass.
+          required: true
