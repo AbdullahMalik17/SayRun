@@ -1,0 +1,49 @@
+name: Feature Request
+description: Propose a new capability, adapter, fast-path command, or evaluation fixture.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an improvement to **SayRun**!
+        All features must preserve SayRun's local safety boundaries (`Ctrl+Alt+X` kill switch, confirmation wall, `IsPassword` block, and untrusted-data isolation).
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or goal
+      description: What problem does this solve, or what workflow does it improve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the expected behavior, CLI flags, API surface, or adapter design.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area of the repository
+      options:
+        - Core / Orchestration (`src/sayrun/core/`)
+        - Adapters / OS Accessibility (`src/sayrun/adapters/`)
+        - Safety / Policy (`src/sayrun/safety/`)
+        - Voice / Bilingual Evals (`src/sayrun/voice/`)
+        - Observability / Logging (`src/sayrun/observability/`)
+        - Documentation / Tests
+    validations:
+      required: true
+
+  - type: textarea
+    id: safety_impact
+    attributes:
+      label: Safety & privacy considerations
+      description: Does this touch the allowlist, confirmation wall, credential guards, or logging? How should it fail closed?
+      placeholder: "Example: Adds calc.exe to SAFE_APP_ALLOWLIST; keeps all destructive keywords and shells blocked."
+    validations:
+      required: true

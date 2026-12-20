@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Report (Private)
+    url: https://github.com/AbdullahMalik17/SayRun/security/advisories/new
+    about: Privately report security vulnerabilities or safety-gate bypasses.
+  - name: Good First Issues
+    url: https://github.com/AbdullahMalik17/SayRun/blob/main/docs/GOOD_FIRST_ISSUES.md
+    about: Browse 8 small, concrete starter tasks for new contributors.
